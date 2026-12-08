@@ -1,0 +1,29 @@
+storage/saved_traj/
+storage/finetuned_policy/
+storage/trained_model/
+.idea/
+.vscode/
+swanlog/
+__pycache__/
+/image/
+/storage/logs/
+/storage/logs_backup/
+/wandb/
+/figures/
+/storage/analysis/
+/.codex
+/run_iteration_hparam_sweep.py
+/storage/hparam_sweep/
+/storage/auto_runs/
+
+# Local benchmark reports and toss data artifacts.
+/docs/benchmarks/server_10.5.8.205_device.json
+/docs/benchmarks/server_10.5.8.205_warp.json
+/storage/assets/toss/
+/storage/mocap/toss.npz
+/storage/policy/toss/
+
+# Local server connection and environment notes.
+/README_SERVERS.md
+
+.env
