@@ -27,3 +27,16 @@ __pycache__/
 /README_SERVERS.md
 
 .env
+# Python virtual environments & uv/pytest caches
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+.ruff_cache/
+
+# Large model checkpoints & local trajectory binaries (if created outside storage/)
+*.pth
+*.pt
+*.onnx
+*.pkl

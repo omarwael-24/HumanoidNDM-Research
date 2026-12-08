@@ -2,6 +2,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from utils import g1_tracking_constants as consts
 from utils.g1_tracking_constants import LINK_JOINT_NAMES_29
@@ -17,6 +18,9 @@ original_state_info = {
 }
 state_dim = max(index for bounds in original_state_info.values() for index in bounds)
 ROOT_HEIGHT_SLICE = slice(*original_state_info["root_height"])
+QVEL_START, QVEL_END = original_state_info["qvel"]
+CTRL_DT = 0.02
+MU_MIN = 1e-2
 
 obs_scale_info = {
     "gyro": 0.1,
@@ -169,7 +173,7 @@ class HistoryModelEnsemble(nn.Module):
         self,
         args,
         g1_kinematics=None,
-        activation_function=nn.ELU,
+        activation_function=nn.SiLU,
         pred_items: list | None = None,
     ):
         super().__init__()
@@ -195,19 +199,87 @@ class HistoryModelEnsemble(nn.Module):
             self.history_encoder = None
             self.register_parameter("history_pos_embed", None)
 
-        input_feature_dim = self.transformer_embed_dim + state_dim + consts.actor_joint_num
+        # 1. C^infinity action-free state-history backbone: [z_t, s_tilde] -> h_t
+        input_feature_dim = self.transformer_embed_dim + state_dim
         self._build_decoder_body(input_feature_dim, args, activation_function)
-        self.state_heads = VectorizedLinearHeads(self.ensemble_num, self.decoder_output_dim, state_dim)
+
+        # 2. Monotone smooth torque-saturation layer: psi(s_tilde, a_t)
+        init_raw_alpha = math.log(math.expm1(0.2))
+        init_raw_gamma = math.log(math.expm1(1.0))
+        self.torque_raw_alpha = nn.Parameter(
+            torch.full((self.ensemble_num, self.actor_joint_num), init_raw_alpha)
+        )
+        self.torque_raw_gamma = nn.Parameter(
+            torch.full((self.ensemble_num, self.actor_joint_num), init_raw_gamma)
+        )
+        self.torque_bias_head = VectorizedLinearHeads(
+            self.ensemble_num, state_dim, self.actor_joint_num
+        )
+        with torch.no_grad():
+            self.torque_bias_head.weight.mul_(0.1)
+            self.torque_bias_head.bias.mul_(0.1)
+
+        # 3. Control-affine residual heads: drift, off-diagonal coupling, and positive diagonal gain
+        self.drift_head = VectorizedLinearHeads(
+            self.ensemble_num, self.decoder_output_dim, state_dim
+        )
+        with torch.no_grad():
+            self.drift_head.weight.mul_(0.1)
+            self.drift_head.bias.mul_(0.1)
+        self.coupling_head = VectorizedLinearHeads(
+            self.ensemble_num, self.decoder_output_dim, state_dim * self.actor_joint_num
+        )
+        with torch.no_grad():
+            self.coupling_head.weight.mul_(0.1)
+            self.coupling_head.bias.mul_(0.1)
+        self.diag_gain_head = VectorizedLinearHeads(
+            self.ensemble_num, self.decoder_output_dim, self.actor_joint_num
+        )
+        init_diag_bias = math.log(math.expm1(0.05))
+        with torch.no_grad():
+            self.diag_gain_head.weight.mul_(0.1)
+            self.diag_gain_head.bias.fill_(init_diag_bias)
+
+    @property
+    def state_heads(self):
+        return self.drift_head
 
     def _setup_common_attributes(self, args, g1_kinematics, pred_items):
         self.pred_items = pred_items or list(original_state_info.keys())
         self.history_len = args.history_length
         self.obs_joint_num = consts.obs_joint_num
         self.actor_joint_num = consts.actor_joint_num
+        self.actor_joint_ids = list(consts.actor_joint_ids)
         self.use_estimated_root_height = uses_estimated_root_height(args)
         self.use_actual_root_state = uses_actual_root_state(args)
 
+        self.w_qdot = float(getattr(args, "w_qdot", 1.0))
+        self.lambda_curv = float(getattr(args, "lambda_curv", 1e-3))
+        self.lambda_stab = float(getattr(args, "lambda_stab", 1e-2))
+        self.collocation_radius = float(getattr(args, "collocation_radius", 0.15))
+        self.collocation_state_std = float(getattr(args, "collocation_state_std", 0.05))
+        self.gamma_max = float(getattr(args, "gamma_max", 2.0))
+        self.ctrl_dt = float(getattr(args, "ctrl_dt", CTRL_DT))
+        self.mu_min = float(getattr(args, "mu_min", MU_MIN))
+
         self.register_buffer("state_scale", build_state_scale_tensor())
+
+        # Exact mapping from 23-DoF action index j to 64-D state qvel index (34 + actor_joint_ids[j])
+        actuated_qvel_indices = [QVEL_START + joint_idx for joint_idx in self.actor_joint_ids]
+        self.register_buffer(
+            "actuated_qvel_indices",
+            torch.tensor(actuated_qvel_indices, dtype=torch.long),
+        )
+        diag_basis = torch.zeros((state_dim, self.actor_joint_num), dtype=torch.float32)
+        for action_idx, state_qvel_idx in enumerate(actuated_qvel_indices):
+            diag_basis[state_qvel_idx, action_idx] = 1.0
+        self.register_buffer("actuated_qvel_diag_basis", diag_basis)
+        self.register_buffer("coupling_offdiag_mask", 1.0 - diag_basis)
+
+        zero_root_mask = torch.ones((state_dim,), dtype=torch.float32)
+        zero_root_mask[ROOT_HEIGHT_SLICE] = 0.0
+        self.register_buffer("_zero_root_height_mask", zero_root_mask)
+
         if g1_kinematics is not None:
             self.compute_fk_loss = g1_kinematics.compile()
 
@@ -221,6 +293,11 @@ class HistoryModelEnsemble(nn.Module):
     @property
     def state_scale_tensor(self):
         return self.state_scale
+
+    def _mask_unobserved_root_functional(self, state: torch.Tensor) -> torch.Tensor:
+        if not uses_root_height(self):
+            return state * self._zero_root_height_mask
+        return state
 
     def _predict_next_state_from_scaled_state(self, state_scaled: torch.Tensor, delta_state: torch.Tensor):
         # qvel is instantaneous; predict displacement independently of endpoint velocity.
@@ -256,6 +333,176 @@ class HistoryModelEnsemble(nn.Module):
         self.decoder_body = nn.Sequential(*decoder_layers)
         self.decoder_output_dim = current_dim
 
+    def _apply_torque_saturation(
+        self,
+        current_state_scaled: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> torch.Tensor:
+        bias = self.torque_bias_head(current_state_scaled)
+        actions_eb = actions.unsqueeze(0) if actions.dim() == 2 else actions
+        alpha = F.softplus(self.torque_raw_alpha)[:, None, :]
+        gamma = F.softplus(self.torque_raw_gamma)[:, None, :]
+        return actions_eb + alpha * torch.tanh(gamma * actions_eb + bias)
+
+    def _compute_control_affine_delta(
+        self,
+        history_embedding: torch.Tensor,
+        current_state_scaled: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> torch.Tensor:
+        backbone_input = torch.cat([history_embedding, current_state_scaled], dim=-1)
+        shared_features = self.decoder_body(backbone_input)
+
+        drift = self.drift_head(shared_features)
+        coupling_raw = self.coupling_head(shared_features).reshape(
+            *drift.shape[:-1], state_dim, self.actor_joint_num
+        )
+        diag_gain = F.softplus(self.diag_gain_head(shared_features)) + self.mu_min
+        control_matrix = (
+            coupling_raw * self.coupling_offdiag_mask
+            + diag_gain.unsqueeze(-2) * self.actuated_qvel_diag_basis
+        )
+        psi = self._apply_torque_saturation(current_state_scaled, actions)
+        return drift + torch.einsum("ebij,ebj->ebi", control_matrix, psi)
+
+    def single_step_scaled(
+        self,
+        history_embedding: torch.Tensor,
+        current_state_scaled: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-step transition w_theta(z_t, s_tilde, a) -> s_tilde_{t+1} in scaled state space."""
+        masked_state_scaled = self._mask_unobserved_root_functional(current_state_scaled)
+        delta_state = self._compute_control_affine_delta(
+            history_embedding, masked_state_scaled, actions
+        )
+        if masked_state_scaled.dim() == 2:
+            masked_state_scaled = masked_state_scaled.unsqueeze(0).expand(
+                self.ensemble_num, *masked_state_scaled.shape
+            )
+        next_state_scaled = masked_state_scaled + delta_state
+        return self._mask_unobserved_root_functional(next_state_scaled)
+
+    def compute_regularization_losses(
+        self,
+        history_state: torch.Tensor,
+        history_action: torch.Tensor,
+        action: torch.Tensor,
+        *,
+        lambda_curv: float | None = None,
+        lambda_stab: float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute stochastic log-uniform JVP curvature and spectral stability regularizers."""
+        eff_lambda_curv = self.lambda_curv if lambda_curv is None else float(lambda_curv)
+        eff_lambda_stab = self.lambda_stab if lambda_stab is None else float(lambda_stab)
+
+        history_state = self._mask_unobserved_root_functional(history_state)
+        history_state_scaled = history_state * self.state_scale_tensor
+        previous_states_scaled = history_state_scaled[..., :-1, :]
+        current_state_scaled = history_state_scaled[..., -1, :]
+
+        with torch.no_grad():
+            history_embedding = self._encode_history(previous_states_scaled, history_action)
+
+        # Ensure batch-first [B, E, D] layout for vmap over batch samples.
+        if history_embedding.dim() == 2:
+            batch_size = history_embedding.shape[0]
+            z_be = history_embedding.unsqueeze(1).expand(batch_size, self.ensemble_num, -1)
+            s_be = current_state_scaled.detach().unsqueeze(1).expand(batch_size, self.ensemble_num, -1)
+            a_be = action.detach().unsqueeze(1).expand(batch_size, self.ensemble_num, -1)
+        else:
+            z_be = history_embedding.transpose(0, 1)
+            s_be = current_state_scaled.detach().transpose(0, 1)
+            a_be = action.detach().transpose(0, 1)
+            batch_size = z_be.shape[0]
+
+        device = s_be.device
+        dtype = s_be.dtype
+
+        if eff_lambda_curv <= 0.0 and eff_lambda_stab <= 0.0:
+            zero = s_be.new_zeros(())
+            return {"curv": zero, "act_curv": zero, "stab": zero}
+
+        # Sample collocation states and actions around the batch.
+        xi_s = torch.randn_like(s_be) * self.collocation_state_std
+        s_coll = self._mask_unobserved_root_functional(s_be + xi_s)
+        xi_a = torch.empty_like(a_be).uniform_(-self.collocation_radius, self.collocation_radius)
+        a_coll = torch.clamp(a_be + xi_a, -1.0, 1.0)
+
+        # Sample Rademacher probes v_s in {-1, +1}^64 and v_a in {-1, +1}^23.
+        v_s = torch.randint(0, 2, s_coll.shape, device=device, dtype=dtype) * 2.0 - 1.0
+        v_s = self._mask_unobserved_root_functional(v_s)
+        v_a = torch.randint(0, 2, a_coll.shape, device=device, dtype=dtype) * 2.0 - 1.0
+
+        # Sample log-uniform finite-difference step sizes in [1e-2, 1e-1].
+        log_low = math.log(1e-2)
+        log_high = math.log(1e-1)
+        delta_s = torch.exp(
+            torch.empty((batch_size, self.ensemble_num, 1), device=device, dtype=dtype).uniform_(
+                log_low, log_high
+            )
+        )
+        delta_a = torch.exp(
+            torch.empty((batch_size, self.ensemble_num, 1), device=device, dtype=dtype).uniform_(
+                log_low, log_high
+            )
+        )
+
+        def single_sample_step(z_sample, s_sample, a_sample):
+            return self.single_step_scaled(
+                z_sample.unsqueeze(1), s_sample.unsqueeze(1), a_sample.unsqueeze(1)
+            ).squeeze(1)
+
+        def jvp_state_single(z_sample, s_sample, a_sample, v_sample):
+            _, tangent = torch.func.jvp(
+                lambda s_in: single_sample_step(z_sample, s_in, a_sample),
+                (s_sample,),
+                (v_sample,),
+            )
+            return tangent
+
+        def jvp_action_single(z_sample, s_sample, a_sample, v_sample):
+            _, tangent = torch.func.jvp(
+                lambda a_in: single_sample_step(z_sample, s_sample, a_in),
+                (a_sample,),
+                (v_sample,),
+            )
+            return tangent
+
+        jvp_s_0 = torch.func.vmap(jvp_state_single)(z_be, s_coll, a_coll, v_s)
+
+        if eff_lambda_curv > 0.0:
+            jvp_s_d = torch.func.vmap(jvp_state_single)(
+                z_be, s_coll + delta_s * v_s, a_coll, v_s
+            )
+            diff_s = (jvp_s_d - jvp_s_0) / delta_s
+            r_curv = torch.mean(torch.sum(diff_s * diff_s, dim=-1))
+
+            jvp_a_0 = torch.func.vmap(jvp_action_single)(z_be, s_coll, a_coll, v_a)
+            jvp_a_d = torch.func.vmap(jvp_action_single)(
+                z_be, s_coll, a_coll + delta_a * v_a, v_a
+            )
+            diff_a = (jvp_a_d - jvp_a_0) / delta_a
+            r_act_curv = torch.mean(torch.sum(diff_a * diff_a, dim=-1))
+        else:
+            r_curv = s_be.new_zeros(())
+            r_act_curv = s_be.new_zeros(())
+
+        if eff_lambda_stab > 0.0:
+            jvp_norm = torch.sqrt(torch.sum(jvp_s_0 * jvp_s_0, dim=-1) + 1e-12)
+            v_norm = torch.norm(v_s, p=2, dim=-1)
+            growth_bound = 1.0 + self.gamma_max * self.ctrl_dt
+            excess = F.relu(jvp_norm - growth_bound * v_norm)
+            r_stab = torch.mean(excess * excess)
+        else:
+            r_stab = s_be.new_zeros(())
+
+        return {
+            "curv": r_curv,
+            "act_curv": r_act_curv,
+            "stab": r_stab,
+        }
+
     def loss(self, pred_state, true_state):
         loss_dict = {}
         pred_state = mask_unobserved_root_state(self, pred_state)
@@ -266,6 +513,11 @@ class HistoryModelEnsemble(nn.Module):
 
         for key in self.pred_items:
             loss_dict[key] = torch.mean(torch.norm(pred_decomposed[key] - true_decomposed[key], p=2, dim=-1))
+
+        # Direct phase-space L2 supervision on unscaled joint velocities qdot
+        pred_qvel_raw = extract_state(pred_state, "qvel")
+        true_qvel_raw = extract_state(true_state, "qvel")
+        loss_dict["qdot_phase"] = F.mse_loss(pred_qvel_raw, true_qvel_raw)
 
         pred_root_height = pred_decomposed["root_height"]
         true_root_height = true_decomposed["root_height"]
@@ -296,6 +548,7 @@ class HistoryModelEnsemble(nn.Module):
             )
         )
         return loss_dict
+
     def expand_history_to_member_dim(self, history_state: torch.Tensor):
         if history_state.dim() == 4:
             return history_state
@@ -356,9 +609,9 @@ class HistoryModelEnsemble(nn.Module):
         current_state_scaled = history_state_scaled[..., -1, :]
         history_embedding = self._encode_history(previous_states_scaled, history_actions)
 
-        full_input = torch.cat([history_embedding, current_state_scaled, actions], dim=-1)
-        shared_features = self.decoder_body(full_input)
-        delta_state = self.state_heads(shared_features)
+        delta_state = self._compute_control_affine_delta(
+            history_embedding, current_state_scaled, actions
+        )
 
         if current_state_scaled.dim() == 2:
             current_state_scaled = current_state_scaled.unsqueeze(0).expand(self.ensemble_num, *current_state_scaled.shape)
@@ -371,7 +624,6 @@ class HistoryModelEnsemble(nn.Module):
         action: torch.Tensor,
     ):
         return self.forward_members(history_state, history_action, action).mean(dim=0)
-
 
     def loss_members(self, pred_states, true_state):
         if pred_states.dim() != 3:

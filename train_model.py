@@ -97,8 +97,13 @@ def rollout_history_model(
 def train_init_epoch(
     data_loader, network, optimizer, loss_weights, domain_name,
     use_ensemble_bootstrap, bootstrap_prob, device,
+    w_qdot=None, lambda_curv=None, lambda_stab=None,
 ):
     network.train()
+    eff_w_qdot = float(getattr(network, "w_qdot", 0.0)) if w_qdot is None else float(w_qdot)
+    eff_lambda_curv = float(getattr(network, "lambda_curv", 0.0)) if lambda_curv is None else float(lambda_curv)
+    eff_lambda_stab = float(getattr(network, "lambda_stab", 0.0)) if lambda_stab is None else float(lambda_stab)
+
     loss_sums = {domain_name + "/" + key: torch.tensor(0.0, device=device) for key in loss_weights}
     sample_count = 0
     for states, clean_states, actions in data_loader:
@@ -113,13 +118,34 @@ def train_init_epoch(
         member_sample_mask = sample_member_bootstrap_mask(
             network, states.shape[0], device, use_ensemble_bootstrap, bootstrap_prob,
         )
-        loss_dict = {key: torch.tensor(0.0, device=device) for key in loss_sums}
+        loss_dict = {domain_name + "/" + key: torch.tensor(0.0, device=device) for key in loss_weights}
         for step, pred_next_state in enumerate(pred_states):
             step_losses = compute_member_bootstrap_loss(
                 network, pred_next_state, clean_states[:, network.history_len + step], member_sample_mask,
             )
             for key, weight in loss_weights.items():
                 loss_dict[domain_name + "/" + key] += step_losses[key] * weight / rollout_length
+            if eff_w_qdot > 0.0 and "qdot_phase" in step_losses:
+                qdot_key = domain_name + "/qdot_phase"
+                if qdot_key not in loss_dict:
+                    loss_dict[qdot_key] = torch.tensor(0.0, device=device)
+                loss_dict[qdot_key] = loss_dict[qdot_key] + step_losses["qdot_phase"] * eff_w_qdot / rollout_length
+
+        if (eff_lambda_curv > 0.0 or eff_lambda_stab > 0.0) and hasattr(
+            network, "compute_regularization_losses"
+        ):
+            reg_losses = network.compute_regularization_losses(
+                states[:, :network.history_len],
+                actions[:, :network.history_len - 1],
+                actions[:, network.history_len - 1],
+                lambda_curv=eff_lambda_curv,
+                lambda_stab=eff_lambda_stab,
+            )
+            if eff_lambda_curv > 0.0:
+                loss_dict[domain_name + "/curv"] = reg_losses["curv"] * eff_lambda_curv
+                loss_dict[domain_name + "/act_curv"] = reg_losses["act_curv"] * eff_lambda_curv
+            if eff_lambda_stab > 0.0:
+                loss_dict[domain_name + "/stab"] = reg_losses["stab"] * eff_lambda_stab
 
         optimizer.zero_grad()
         sum(loss_dict.values()).backward()
@@ -128,6 +154,8 @@ def train_init_epoch(
 
         batch_size = states.shape[0]
         for key, loss in loss_dict.items():
+            if key not in loss_sums:
+                loss_sums[key] = torch.tensor(0.0, device=device)
             loss_sums[key] += loss.detach() * batch_size
         sample_count += batch_size
 
@@ -137,10 +165,12 @@ def train_init_epoch(
 def train_finetune_epoch(
     data_loader, network, optimizer, loss_weights, domain_name,
     use_ensemble_bootstrap, bootstrap_prob, device,
+    w_qdot=None, lambda_curv=None, lambda_stab=None,
 ):
     return train_init_epoch(
         ((states, states, actions) for states, actions in data_loader),
         network, optimizer, loss_weights, domain_name, use_ensemble_bootstrap, bootstrap_prob, device,
+        w_qdot=w_qdot, lambda_curv=lambda_curv, lambda_stab=lambda_stab,
     )
 
 
@@ -184,6 +214,9 @@ def _train_model(args, g1_kinematics, initialize):
         losses = train_epoch(
             data_loader, model, optimizer, args.loss_weights, "target",
             args.use_ensemble_bootstrap, args.ensemble_bootstrap_prob, device,
+            w_qdot=getattr(args, "w_qdot", None),
+            lambda_curv=getattr(args, "lambda_curv", None),
+            lambda_stab=getattr(args, "lambda_stab", None),
         )
         if not losses:
             break

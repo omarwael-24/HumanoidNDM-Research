@@ -11,6 +11,9 @@ from train_model import train_init_epoch
 from utils import g1_tracking_constants as consts
 from utils.network.model import (
     HistoryModelEnsemble,
+    QVEL_START,
+    append_history_action,
+    append_history_state,
     extract_state,
     mask_unobserved_root_state,
     original_state_info,
@@ -115,13 +118,11 @@ class StatePipelineTests(unittest.TestCase):
                     0.8,
                     "cpu",
                 )
-                self.assertEqual(
-                    set(losses),
-                    {
-                        f"target/{key}"
-                        for key in self.config["model_training"]["loss_weights"]
-                    },
-                )
+                expected_loss_keys = {
+                    f"target/{key}"
+                    for key in self.config["model_training"]["loss_weights"]
+                } | {"target/qdot_phase", "target/curv", "target/act_curv", "target/stab"}
+                self.assertEqual(set(losses), expected_loss_keys)
                 self.assertTrue(all(torch.isfinite(value) for value in losses.values()))
                 self.assertFalse(torch.equal(before, model.state_heads.weight))
                 prediction = model(
@@ -341,6 +342,260 @@ class StatePipelineTests(unittest.TestCase):
         self.assertEqual(updates, 0)
         self.assertFalse(optimizer.state)
         self.assertEqual(scheduler.last_epoch, 0)
+
+    def test_shape_and_integration_equivalence_ensemble_1_and_5(self):
+        self.assertEqual(self.config["model_training"]["ensemble_num"], 1)
+        for ensemble_num in (1, 5):
+            with self.subTest(ensemble_num=ensemble_num):
+                args = SimpleNamespace(
+                    **(self.config["common"] | self.config["model_training"])
+                )
+                args.history_length = 3
+                args.ensemble_num = ensemble_num
+                args.d_model = 16
+                args.dim_feedforward = 16
+                args.num_encoder_layers = 1
+                args.decoder_hidden_layers = [32]
+                args.key_qpos_joints = [0, 3]
+                args.key_qvel_joints = [1, 4]
+                model = HistoryModelEnsemble(args, DifferentiableKinematicsStub())
+
+                # Verify C^infinity SiLU action-free backbone
+                self.assertEqual(
+                    model.decoder_body[0].in_features, args.d_model + state_dim
+                )
+                self.assertTrue(
+                    any(isinstance(m, torch.nn.SiLU) for m in model.decoder_body)
+                )
+                self.assertFalse(
+                    any(isinstance(m, torch.nn.ELU) for m in model.decoder_body)
+                )
+
+                history_state = self.state[:, None].repeat(1, 3, 1)
+                history_action = torch.randn(self.batch, 2, consts.actor_joint_num) * 0.2
+                action = torch.randn(self.batch, consts.actor_joint_num) * 0.2
+
+                pred_members = model.forward_members(history_state, history_action, action)
+                pred_mean = model(history_state, history_action, action)
+                self.assertEqual(tuple(pred_members.shape), (ensemble_num, self.batch, 64))
+                self.assertEqual(tuple(pred_mean.shape), (self.batch, 64))
+                torch.testing.assert_close(pred_mean, pred_members.mean(dim=0))
+
+                # Multi-step autoregressive rollout compatibility with train_policy.py
+                member_hist = history_state.unsqueeze(0).expand(ensemble_num, -1, -1, -1).clone()
+                member_act_hist = history_action.unsqueeze(0).expand(ensemble_num, -1, -1, -1).clone()
+                for _ in range(4):
+                    step_act = torch.randn(self.batch, consts.actor_joint_num) * 0.1
+                    next_members = model.forward_members(member_hist, member_act_hist, step_act)
+                    self.assertEqual(tuple(next_members.shape), (ensemble_num, self.batch, 64))
+                    self.assertTrue(torch.isfinite(next_members).all())
+                    member_hist = append_history_state(member_hist, next_members)
+                    member_act_hist = append_history_action(
+                        member_act_hist, model.expand_action_to_member_dim(step_act)
+                    )
+
+                # Verify G1Kinematics / loss compatibility on 64-D outputs
+                loss_dict = model.loss_members(pred_members, self.state)
+                self.assertIn("qdot_phase", loss_dict)
+                self.assertTrue(all(torch.isfinite(v) for v in loss_dict.values()))
+
+    def test_action_jacobian_diagonal_positivity(self):
+        for ensemble_num in (1, 5):
+            with self.subTest(ensemble_num=ensemble_num):
+                args = SimpleNamespace(
+                    **(self.config["common"] | self.config["model_training"])
+                )
+                args.history_length = 3
+                args.ensemble_num = ensemble_num
+                args.d_model = 16
+                args.dim_feedforward = 16
+                args.num_encoder_layers = 1
+                args.decoder_hidden_layers = [32]
+                model = HistoryModelEnsemble(args, DifferentiableKinematicsStub()).eval()
+
+                for scale in (0.1, 2.0):
+                    history_state = torch.randn(4, 3, state_dim) * scale
+                    history_action = torch.randn(4, 2, consts.actor_joint_num) * 0.5
+                    action = torch.empty(4, consts.actor_joint_num).uniform_(-1.0, 1.0)
+
+                    for sample_idx in range(4):
+                        hs = history_state[sample_idx : sample_idx + 1]
+                        ha = history_action[sample_idx : sample_idx + 1]
+                        act = action[sample_idx]
+
+                        jac_members = torch.func.jacrev(
+                            lambda a_in: model.forward_members(hs, ha, a_in.unsqueeze(0)).squeeze(1)
+                        )(act)  # [E, 64, 23]
+                        self.assertEqual(
+                            tuple(jac_members.shape),
+                            (ensemble_num, state_dim, consts.actor_joint_num),
+                        )
+
+                        for action_idx, joint_idx in enumerate(consts.actor_joint_ids):
+                            qvel_state_idx = QVEL_START + joint_idx
+                            diag_entries = jac_members[:, qvel_state_idx, action_idx]
+                            self.assertTrue(
+                                bool((diag_entries > 0.0).all()),
+                                f"Expected strictly positive diagonal Jacobian at action {action_idx} "
+                                f"(qvel index {qvel_state_idx}), got {diag_entries.tolist()}",
+                            )
+
+    def test_taylor_remainder_slope_2(self):
+        args = SimpleNamespace(
+            **(self.config["common"] | self.config["model_training"])
+        )
+        args.history_length = 3
+        args.ensemble_num = 1
+        args.d_model = 16
+        args.dim_feedforward = 16
+        args.num_encoder_layers = 1
+        args.decoder_hidden_layers = [32]
+        model = HistoryModelEnsemble(args, DifferentiableKinematicsStub()).double().eval()
+
+        torch.manual_seed(42)
+        z_t = torch.randn(1, 2, args.d_model, dtype=torch.float64)
+        s_t = torch.randn(1, 2, state_dim, dtype=torch.float64) * 0.5
+        a_t = torch.empty(1, 2, consts.actor_joint_num, dtype=torch.float64).uniform_(-0.8, 0.8)
+
+        v_s = torch.randn_like(s_t)
+        v_s = v_s / torch.norm(v_s)
+        v_a = torch.randn_like(a_t)
+        v_a = v_a / torch.norm(v_a)
+
+        step_sizes = np.geomspace(1e-3, 1e-1, num=5)
+
+        for mode in ("state", "action"):
+            with self.subTest(mode=mode):
+                if mode == "state":
+                    fn = lambda x: model.single_step_scaled(z_t, x, a_t)
+                    x0, v = s_t, v_s
+                else:
+                    fn = lambda x: model.single_step_scaled(z_t, s_t, x)
+                    x0, v = a_t, v_a
+
+                y0, jvp_val = torch.func.jvp(fn, (x0,), (v,))
+                remainders = []
+                for h in step_sizes:
+                    y_pert = fn(x0 + float(h) * v)
+                    rem = torch.norm(y_pert - y0 - float(h) * jvp_val).item()
+                    remainders.append(rem)
+
+                log_h = np.log(step_sizes)
+                log_r = np.log(np.asarray(remainders))
+                slope = float(np.polyfit(log_h, log_r, 1)[0])
+                self.assertGreaterEqual(
+                    slope,
+                    1.85,
+                    f"Taylor remainder slope ({slope:.4f}) below 1.85 for {mode}: {remainders}",
+                )
+                self.assertLessEqual(
+                    slope,
+                    2.15,
+                    f"Taylor remainder slope ({slope:.4f}) above 2.15 for {mode}: {remainders}",
+                )
+
+    def test_128_step_rollout_gradient_stability(self):
+        torch.manual_seed(11)
+        args = SimpleNamespace(
+            **(self.config["common"] | self.config["model_training"])
+        )
+        args.history_length = 3
+        args.ensemble_num = 1
+        args.d_model = 16
+        args.dim_feedforward = 16
+        args.num_encoder_layers = 1
+        args.decoder_hidden_layers = [32]
+        args.key_qpos_joints = [0, 3]
+        args.key_qvel_joints = [1, 4]
+        model = HistoryModelEnsemble(args, DifferentiableKinematicsStub())
+
+        # Train briefly with curvature + spectral stability regularization.
+        steps_train = args.history_length + 3
+        train_states = self.state[:, None].repeat(1, steps_train, 1)
+        train_actions = torch.randn(self.batch, steps_train, consts.actor_joint_num) * 0.05
+        model_opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+        for _ in range(5):
+            reg_losses = train_init_epoch(
+                [(train_states, train_states.clone(), train_actions)],
+                model,
+                model_opt,
+                self.config["model_training"]["loss_weights"],
+                "target",
+                False,
+                0.8,
+                "cpu",
+                w_qdot=args.w_qdot,
+                lambda_curv=args.lambda_curv,
+                lambda_stab=args.lambda_stab,
+            )
+            self.assertTrue(all(torch.isfinite(v) for v in reg_losses.values()))
+
+        # Freeze model and run a 128-step autoregressive policy rollout with backprop.
+        model.requires_grad_(False).eval()
+        policy_args = SimpleNamespace(
+            **(self.config["common"] | self.config["policy_training"])
+        )
+        policy = build_torch_policy_network(
+            policy_args.policy_num_obs, consts.actor_joint_num, [32]
+        )
+
+        horizon = 128
+        traj = SimpleNamespace(
+            qpos=torch.tensor(
+                np.tile(consts.DEFAULT_QPOS, (horizon + 4, 1)), dtype=torch.float32
+            ),
+            qvel=torch.zeros(horizon + 4, 35),
+            gvec=torch.tensor([[0.0, 0.0, -1.0]]).repeat(horizon + 4, 1),
+            gyro=torch.zeros(horizon + 4, 3),
+        )
+
+        current_state = self.state.clone()
+        member_history = current_state.unsqueeze(1).repeat(1, args.history_length, 1).unsqueeze(0)
+        member_action_history = torch.zeros(
+            (1, self.batch, args.history_length - 1, consts.actor_joint_num),
+            dtype=current_state.dtype,
+        )
+        last_action = torch.zeros(self.batch, consts.actor_joint_num)
+        default_qpos = torch.tensor(consts.DEFAULT_QPOS[7:], dtype=torch.float32).unsqueeze(0)
+
+        total_loss = torch.tensor(0.0)
+        for step in range(horizon):
+            step_idx = torch.full((self.batch,), step + 1, dtype=torch.long)
+            obs = get_observation(policy_args, current_state, last_action, traj, step_idx, "cpu")
+            raw_action = policy(obs)
+            motor_target = default_qpos.expand(self.batch, -1).clone()
+            motor_target[:, consts.actor_joint_ids] = (
+                raw_action * consts.action_scale
+                + traj.qpos[step_idx][:, 7:][:, consts.actor_joint_ids]
+            )
+            act = motor_target[:, consts.actor_joint_ids]
+
+            pred_next = model.forward_members(member_history, member_action_history, act)
+            self.assertTrue(torch.isfinite(pred_next).all(), f"Non-finite state at step {step}")
+            current_state = pred_next.mean(dim=0)
+            member_history = append_history_state(member_history, pred_next)
+            member_action_history = append_history_action(
+                member_action_history, model.expand_action_to_member_dim(act)
+            )
+            last_action = raw_action
+
+            step_loss = (
+                extract_state(current_state, "qpos").square().mean()
+                + extract_state(current_state, "rp").square().mean()
+            )
+            total_loss = total_loss + step_loss / horizon
+
+        policy.zero_grad()
+        total_loss.backward()
+
+        grad_norm_sq = 0.0
+        for param in policy.parameters():
+            self.assertIsNotNone(param.grad)
+            self.assertTrue(torch.isfinite(param.grad).all())
+            grad_norm_sq += param.grad.detach().norm(2).item() ** 2
+        grad_norm = grad_norm_sq ** 0.5
+        self.assertGreater(grad_norm, 0.0)
+        self.assertLess(grad_norm, 1e6, f"128-step rollout gradient norm exploded: {grad_norm}")
 
 
 if __name__ == "__main__":

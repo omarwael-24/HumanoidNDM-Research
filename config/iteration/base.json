@@ -75,6 +75,11 @@
         "buffer_episodes": 100,
         "train_with_base_model": false,
         "use_estimated_root_height": true,
+        "w_qdot": 1.0,
+        "lambda_curv": 1e-3,
+        "lambda_stab": 1e-2,
+        "collocation_radius": 0.15,
+        "gamma_max": 2.0,
         "key_qpos_joints": null,
         "key_qvel_joints": null,
         "loss_weights": {
