@@ -47,3 +47,4 @@ env/
 *.png
 !assets/figures/*.png
 !storage/assets/**/*.png
+*.pdf
