@@ -1,0 +1,47 @@
+{
+  "Base Policy (Pre-Finetune)": {
+    "collect/qpos": 0.05819181725382805,
+    "collect/qvel": 0.29817456007003784,
+    "collect/gyro": 0.18383760750293732,
+    "collect/root_height": 0.008082052692770958,
+    "collect/rp": 0.026891322806477547,
+    "collect/gl_pos": 0.19165804982185364,
+    "collect/gl_rot": 0.026061829179525375,
+    "collect/energy": 1.8622947931289673,
+    "collect/force": 6.444105625152588,
+    "collect/smoothness": 0.00023764236539136618,
+    "collect/rp_smoothness": 3.9287177060032263e-05,
+    "collect/height_smoothness": 1.42888784466777e-05,
+    "collect/success_rate": 0.92578125
+  },
+  "Legacy Baseline (M=5, ELU)": {
+    "collect/qpos": 0.05741889402270317,
+    "collect/qvel": 0.29403042793273926,
+    "collect/gyro": 0.17792688310146332,
+    "collect/root_height": 0.008211599662899971,
+    "collect/rp": 0.02685099095106125,
+    "collect/gl_pos": 0.19808965921401978,
+    "collect/gl_rot": 0.02477155812084675,
+    "collect/energy": 1.8657538890838623,
+    "collect/force": 6.453970432281494,
+    "collect/smoothness": 0.00026708998484537005,
+    "collect/rp_smoothness": 2.318659426236991e-05,
+    "collect/height_smoothness": 1.6862366464920342e-05,
+    "collect/success_rate": 0.95703125
+  },
+  "Ours (M=1, SiLU)": {
+    "collect/qpos": 0.05795363709330559,
+    "collect/qvel": 0.28755617141723633,
+    "collect/gyro": 0.18566499650478363,
+    "collect/root_height": 0.00804155319929123,
+    "collect/rp": 0.026774384081363678,
+    "collect/gl_pos": 0.19042131304740906,
+    "collect/gl_rot": 0.025969989597797394,
+    "collect/energy": 1.8508400917053223,
+    "collect/force": 6.41259765625,
+    "collect/smoothness": 0.0002614057739265263,
+    "collect/rp_smoothness": 3.5500921512721106e-05,
+    "collect/height_smoothness": 1.5690158761572093e-05,
+    "collect/success_rate": 0.93359375
+  }
+}

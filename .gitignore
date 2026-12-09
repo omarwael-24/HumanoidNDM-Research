@@ -39,4 +39,11 @@ env/
 *.pth
 *.pt
 *.onnx
+*.onnx.data
 *.pkl
+
+# Local evaluation bundles & stray plots (keep tracked README figures in assets/figures/)
+/chao_eval_bundle/
+*.png
+!assets/figures/*.png
+!storage/assets/**/*.png
