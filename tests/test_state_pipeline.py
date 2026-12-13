@@ -407,6 +407,7 @@ class StatePipelineTests(unittest.TestCase):
                 )
                 args.history_length = 3
                 args.ensemble_num = ensemble_num
+                args.constrain_positive_diag = True
                 args.d_model = 16
                 args.dim_feedforward = 16
                 args.num_encoder_layers = 1
@@ -439,6 +440,55 @@ class StatePipelineTests(unittest.TestCase):
                                 f"Expected strictly positive diagonal Jacobian at action {action_idx} "
                                 f"(qvel index {qvel_state_idx}), got {diag_entries.tolist()}",
                             )
+
+    def test_ablation_config_toggles(self):
+        configs = [
+            dict(ensemble_num=5, control_affine=False, constrain_positive_diag=False, activation="elu", use_torque_saturation=False),
+            dict(ensemble_num=1, control_affine=False, constrain_positive_diag=False, activation="elu", use_torque_saturation=False),
+            dict(ensemble_num=1, control_affine=True, constrain_positive_diag=False, activation="elu", use_torque_saturation=True),
+            dict(ensemble_num=1, control_affine=True, constrain_positive_diag=True, activation="elu", use_torque_saturation=True),
+            dict(ensemble_num=1, control_affine=True, constrain_positive_diag=False, activation="silu", use_torque_saturation=False),
+            dict(ensemble_num=1, control_affine=True, constrain_positive_diag=False, activation="silu", use_torque_saturation=True),
+        ]
+        history_state = torch.randn(2, 3, state_dim) * 0.1
+        history_action = torch.randn(2, 2, consts.actor_joint_num) * 0.1
+        action = torch.randn(2, consts.actor_joint_num) * 0.1
+
+        for overrides in configs:
+            with self.subTest(**overrides):
+                args = SimpleNamespace(**(self.config["common"] | self.config["model_training"]))
+                args.history_length = 3
+                args.d_model = 16
+                args.dim_feedforward = 16
+                args.num_encoder_layers = 1
+                args.decoder_hidden_layers = [32]
+                for k, v in overrides.items():
+                    setattr(args, k, v)
+
+                model = HistoryModelEnsemble(args, DifferentiableKinematicsStub())
+                pred_members = model.forward_members(history_state, history_action, action)
+                self.assertEqual(tuple(pred_members.shape), (overrides["ensemble_num"], 2, state_dim))
+                self.assertTrue(torch.isfinite(pred_members).all())
+
+                regs = model.compute_regularization_losses(
+                    history_state, history_action, action, lambda_curv=1e-3, lambda_stab=1e-2
+                )
+                self.assertTrue(all(torch.isfinite(v) for v in regs.values()))
+
+                # Confirm unconstrained diagonal can take negative values when forced negative
+                if overrides["control_affine"] and not overrides["constrain_positive_diag"]:
+                    with torch.no_grad():
+                        model.diag_gain_head.weight.zero_()
+                        model.diag_gain_head.bias.fill_(-5.0)
+                    jac = torch.func.jacrev(
+                        lambda a_in: model.forward_members(
+                            history_state[:1], history_action[:1], a_in.unsqueeze(0)
+                        ).squeeze(1)
+                    )(action[0])
+                    diag_vals = torch.stack(
+                        [jac[0, QVEL_START + j_idx, a_idx] for a_idx, j_idx in enumerate(consts.actor_joint_ids)]
+                    )
+                    self.assertTrue(bool((diag_vals < 0.0).all()))
 
     def test_taylor_remainder_slope_2(self):
         args = SimpleNamespace(

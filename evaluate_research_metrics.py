@@ -45,6 +45,20 @@ from scipy.stats import pearsonr, spearmanr
 import torch
 import torch.nn as nn
 
+try:
+    import jax.numpy as _jnp
+
+    _orig_jnp_clip = _jnp.clip
+
+    def _compat_jnp_clip(a, a_min=None, a_max=None, *, min=None, max=None):
+        lo = min if min is not None else a_min
+        hi = max if max is not None else a_max
+        return _orig_jnp_clip(a, lo, hi)
+
+    _jnp.clip = _compat_jnp_clip
+except Exception:
+    pass
+
 from sim_mjx import ParallelSimG1TrackingMJX
 from utils import g1_tracking_constants as consts
 from utils.math import quat_to_roll_pitch, roll_pitch_to_matrix
@@ -292,7 +306,7 @@ def load_merged_task_config(config_path: str | None) -> dict[str, Any]:
 
 def resolve_checkpoint_and_args(
     ckpt_path: str, explicit_args_path: str | None = None
-) -> tuple[Path, Namespace]:
+) -> tuple[Path, Namespace, dict[str, Any]]:
     p = Path(ckpt_path)
     if p.is_dir():
         model_file = p / "model.pth"
@@ -314,18 +328,24 @@ def resolve_checkpoint_and_args(
         default_model_args.update(base_cfg.get("common", {}))
         default_model_args.update(base_cfg.get("model_training", {}))
 
+    raw_loaded: dict[str, Any] = {}
     if args_file.is_file():
         loaded = json.loads(args_file.read_text())
         if "model_training" in loaded:
+            raw_loaded = {
+                **loaded.get("common", {}),
+                **loaded.get("model_training", {}),
+            }
             merged = deep_merge_dict(base_cfg, loaded)
             default_model_args = {
                 **merged.get("common", {}),
                 **merged.get("model_training", {}),
             }
         else:
+            raw_loaded = loaded
             default_model_args.update(loaded)
 
-    return model_file, Namespace(**default_model_args)
+    return model_file, Namespace(**default_model_args), raw_loaded
 
 
 def load_world_model(
@@ -333,18 +353,34 @@ def load_world_model(
     device: torch.device,
     explicit_args_path: str | None = None,
 ) -> tuple[nn.Module, Namespace, str]:
-    """Load either a physics-structured HistoryModelEnsemble or legacy ELU checkpoint."""
-    model_file, model_args = resolve_checkpoint_and_args(ckpt_path, explicit_args_path)
+    """Load either a HistoryModelEnsemble (any toggle configuration) or legacy ELU checkpoint."""
+    model_file, model_args, raw_loaded = resolve_checkpoint_and_args(
+        ckpt_path, explicit_args_path
+    )
     checkpoint = torch.load(model_file, map_location=device, weights_only=False)
     state_dict = checkpoint.get("model_state_dict", checkpoint)
 
     # Auto-detect architecture from state_dict keys.
-    is_physics_structured = "drift_head.weight" in state_dict
-    if is_physics_structured:
-        if "drift_head.weight" in state_dict:
-            model_args.ensemble_num = int(state_dict["drift_head.weight"].shape[0])
+    if "drift_head.weight" in state_dict:
+        model_args.ensemble_num = int(state_dict["drift_head.weight"].shape[0])
+        has_coupling = "coupling_head.weight" in state_dict
+        has_torque_sat = "torque_raw_alpha" in state_dict
+        model_args.control_affine = has_coupling
+        model_args.use_torque_saturation = has_torque_sat
+
+        # Backward compatibility: pre-toggle control-affine checkpoints saved before
+        # `constrain_positive_diag` existed were trained with Softplus positive diagonal.
+        if has_coupling and "constrain_positive_diag" not in raw_loaded:
+            model_args.constrain_positive_diag = True
+
         model: nn.Module = HistoryModelEnsemble(model_args, g1_kinematics=None).to(device)
-        arch_tag = f"Physics-Structured (M={model.ensemble_num}, SiLU)"
+        act_label = model.activation_name.upper()
+        if model.control_affine:
+            diag_label = "PosDiag" if model.constrain_positive_diag else "Unconstrained"
+            sat_label = "" if model.use_torque_saturation else ", NoSat"
+            arch_tag = f"Control-Affine (M={model.ensemble_num}, {act_label}, {diag_label}{sat_label})"
+        else:
+            arch_tag = f"Standard MLP (M={model.ensemble_num}, {act_label})"
     else:
         if "state_heads.weight" in state_dict:
             model_args.ensemble_num = int(state_dict["state_heads.weight"].shape[0])
@@ -374,16 +410,17 @@ def load_world_model(
 # Validation data loading (from trajectory.pkl)
 # ---------------------------------------------------------------------------
 def sample_validation_sequences(
-    traj_pkl_path: str,
+    traj_pkl_path: str | list[str],
     history_len: int,
     num_samples: int,
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
     """Extract clean validation windows for 1-step, 8-step, and 128-step evaluation."""
     rng = np.random.default_rng(seed)
-    replay_buffer = prepare_replay_buffer([traj_pkl_path], "target")
+    traj_paths = [traj_pkl_path] if isinstance(traj_pkl_path, str) else list(traj_pkl_path)
+    replay_buffer = prepare_replay_buffer(traj_paths, "target")
     if replay_buffer is None:
-        raise RuntimeError(f"Failed to load replay buffer from {traj_pkl_path}")
+        raise RuntimeError(f"Failed to load replay buffer from {traj_paths}")
 
     done_content = replay_buffer.content["termination"].content
     traj_steps = (
@@ -656,6 +693,13 @@ def compute_metric_1_and_2(
             np.linalg.norm(sim_qdot_23, axis=(1, 2)) + 1e-12
         )
 
+        mag_ratio_full = np.linalg.norm(j_theta_np, axis=(1, 2)) / (
+            np.linalg.norm(sim_jacs, axis=(1, 2)) + 1e-8
+        )
+        mag_ratio_qdot = np.linalg.norm(mod_qdot_29, axis=(1, 2)) / (
+            np.linalg.norm(sim_qdot_29, axis=(1, 2)) + 1e-8
+        )
+
         out.update(
             {
                 "jac_rel_err_full_mean": float(rel_full.mean()),
@@ -664,6 +708,10 @@ def compute_metric_1_and_2(
                 "jac_rel_err_qdot_std": float(rel_qdot_29.std()),
                 "jac_rel_err_qdot23_mean": float(rel_qdot_23.mean()),
                 "jac_rel_err_qdot23_std": float(rel_qdot_23.std()),
+                "jac_mag_ratio_mean": float(mag_ratio_full.mean()),
+                "jac_mag_ratio_std": float(mag_ratio_full.std()),
+                "jac_mag_ratio_qdot_mean": float(mag_ratio_qdot.mean()),
+                "jac_mag_ratio_qdot_std": float(mag_ratio_qdot.std()),
                 "per_sample_jac_rel_err": rel_full,
             }
         )
@@ -676,6 +724,10 @@ def compute_metric_1_and_2(
                 "jac_rel_err_qdot_std": float("nan"),
                 "jac_rel_err_qdot23_mean": float("nan"),
                 "jac_rel_err_qdot23_std": float("nan"),
+                "jac_mag_ratio_mean": float("nan"),
+                "jac_mag_ratio_std": float("nan"),
+                "jac_mag_ratio_qdot_mean": float("nan"),
+                "jac_mag_ratio_qdot_std": float("nan"),
                 "per_sample_jac_rel_err": None,
             }
         )
@@ -1116,6 +1168,10 @@ def build_flat_summary(res: dict[str, Any]) -> dict[str, Any]:
         "jac_rel_err_qdot_std": m12["jac_rel_err_qdot_std"],
         "jac_rel_err_qdot23_mean": m12["jac_rel_err_qdot23_mean"],
         "jac_rel_err_qdot23_std": m12["jac_rel_err_qdot23_std"],
+        "jac_mag_ratio_mean": m12["jac_mag_ratio_mean"],
+        "jac_mag_ratio_std": m12["jac_mag_ratio_std"],
+        "jac_mag_ratio_qdot_mean": m12["jac_mag_ratio_qdot_mean"],
+        "jac_mag_ratio_qdot_std": m12["jac_mag_ratio_qdot_std"],
         "diag_positivity_rate_pct_mean": m12["diag_positivity_rate_mean"],
         "diag_positivity_rate_pct_std": m12["diag_positivity_rate_std"],
         "diag_dominance_ratio_mean": m12["diag_dominance_ratio_mean"],
@@ -1166,6 +1222,10 @@ def print_comparison_table(summaries: list[dict[str, Any]]) -> None:
         (
             "M1: Action-Jac Rel Err (qdot 29x23)",
             lambda s: _fmt_pm(s["jac_rel_err_qdot_mean"], s["jac_rel_err_qdot_std"]),
+        ),
+        (
+            "M1: Action-Jac Magnitude Ratio",
+            lambda s: _fmt_pm(s["jac_mag_ratio_mean"], s["jac_mag_ratio_std"]),
         ),
         (
             "M2: Diag Positivity Rate (%)",
@@ -1600,10 +1660,23 @@ def parse_args() -> argparse.Namespace:
         help="Optional explicit args.json for --baseline_ckpt (defaults to sibling args.json).",
     )
     parser.add_argument(
+        "--ours_label",
+        type=str,
+        default="Ours",
+        help="Display label for --ours_ckpt in tables and plots.",
+    )
+    parser.add_argument(
+        "--baseline_label",
+        type=str,
+        default="Baseline",
+        help="Display label for --baseline_ckpt in tables and plots.",
+    )
+    parser.add_argument(
         "--traj_path",
         type=str,
+        nargs="+",
         default=None,
-        help="Path to validation trajectory.pkl.",
+        help="Path(s) to validation trajectory.pkl file(s).",
     )
     parser.add_argument(
         "--config_path",
@@ -1635,6 +1708,11 @@ def parse_args() -> argparse.Namespace:
         help="Skip MuJoCo finite-difference ground-truth Jacobian computation (Metric 1).",
     )
     parser.add_argument(
+        "--no_plots",
+        action="store_true",
+        help="Skip Matplotlib figure generation (still writes JSON and CSV summaries).",
+    )
+    parser.add_argument(
         "--dry_run",
         action="store_true",
         help="Generate temporary synthetic M=1 & M=5 checkpoints + MuJoCo rollout and run full benchmark.",
@@ -1652,7 +1730,7 @@ def main() -> None:
     with tmp_ctx as tmp_dir_str:
         ours_ckpt = args.ours_ckpt
         baseline_ckpt = args.baseline_ckpt
-        traj_path = args.traj_path
+        traj_path: str | list[str] | None = args.traj_path
 
         if args.dry_run:
             ours_ckpt, baseline_ckpt, traj_path = create_dry_run_fixtures(
@@ -1671,12 +1749,12 @@ def main() -> None:
             b_model, b_args, b_tag = load_world_model(
                 baseline_ckpt, device, explicit_args_path=args.baseline_args
             )
-            models_to_eval.append(("Baseline", b_model, b_args, b_tag))
+            models_to_eval.append((args.baseline_label, b_model, b_args, b_tag))
         if ours_ckpt:
             o_model, o_args, o_tag = load_world_model(
                 ours_ckpt, device, explicit_args_path=args.ours_args
             )
-            models_to_eval.append(("Ours", o_model, o_args, o_tag))
+            models_to_eval.append((args.ours_label, o_model, o_args, o_tag))
 
         max_history_len = max(m.history_len for _, m, _, _ in models_to_eval)
         print(
@@ -1720,7 +1798,8 @@ def main() -> None:
         summaries = [build_flat_summary(r) for r in results]
         print_comparison_table(summaries)
         save_json_and_csv(summaries, results, output_dir)
-        generate_figures(results, sim_jacs, output_dir)
+        if not args.no_plots:
+            generate_figures(results, sim_jacs, output_dir)
         print(f"All evaluation artifacts written to: {output_dir.resolve()}")
 
 

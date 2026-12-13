@@ -173,12 +173,14 @@ class HistoryModelEnsemble(nn.Module):
         self,
         args,
         g1_kinematics=None,
-        activation_function=nn.SiLU,
+        activation_function=None,
         pred_items: list | None = None,
     ):
         super().__init__()
         self.ensemble_num = max(1, int(args.ensemble_num))
         self._setup_common_attributes(args, g1_kinematics, pred_items)
+
+        act_cls = self._resolve_activation_cls(activation_function)
 
         self.transformer_embed_dim = args.d_model
         if self.history_len > 1:
@@ -199,50 +201,84 @@ class HistoryModelEnsemble(nn.Module):
             self.history_encoder = None
             self.register_parameter("history_pos_embed", None)
 
-        # 1. C^infinity action-free state-history backbone: [z_t, s_tilde] -> h_t
-        input_feature_dim = self.transformer_embed_dim + state_dim
-        self._build_decoder_body(input_feature_dim, args, activation_function)
+        if self.control_affine:
+            # 1. Action-free state-history backbone: [z_t, s_tilde] -> h_t
+            input_feature_dim = self.transformer_embed_dim + state_dim
+            self._build_decoder_body(input_feature_dim, args, act_cls)
 
-        # 2. Monotone smooth torque-saturation layer: psi(s_tilde, a_t)
-        init_raw_alpha = math.log(math.expm1(0.2))
-        init_raw_gamma = math.log(math.expm1(1.0))
-        self.torque_raw_alpha = nn.Parameter(
-            torch.full((self.ensemble_num, self.actor_joint_num), init_raw_alpha)
-        )
-        self.torque_raw_gamma = nn.Parameter(
-            torch.full((self.ensemble_num, self.actor_joint_num), init_raw_gamma)
-        )
-        self.torque_bias_head = VectorizedLinearHeads(
-            self.ensemble_num, state_dim, self.actor_joint_num
-        )
-        with torch.no_grad():
-            self.torque_bias_head.weight.mul_(0.1)
-            self.torque_bias_head.bias.mul_(0.1)
+            # 2. Optional monotone smooth torque-saturation layer: psi(s_tilde, a_t)
+            if self.use_torque_saturation:
+                init_raw_alpha = math.log(math.expm1(0.2))
+                init_raw_gamma = math.log(math.expm1(1.0))
+                self.torque_raw_alpha = nn.Parameter(
+                    torch.full((self.ensemble_num, self.actor_joint_num), init_raw_alpha)
+                )
+                self.torque_raw_gamma = nn.Parameter(
+                    torch.full((self.ensemble_num, self.actor_joint_num), init_raw_gamma)
+                )
+                self.torque_bias_head = VectorizedLinearHeads(
+                    self.ensemble_num, state_dim, self.actor_joint_num
+                )
+                with torch.no_grad():
+                    self.torque_bias_head.weight.mul_(0.1)
+                    self.torque_bias_head.bias.mul_(0.1)
+            else:
+                self.register_parameter("torque_raw_alpha", None)
+                self.register_parameter("torque_raw_gamma", None)
+                self.torque_bias_head = None
 
-        # 3. Control-affine residual heads: drift, off-diagonal coupling, and positive diagonal gain
-        self.drift_head = VectorizedLinearHeads(
-            self.ensemble_num, self.decoder_output_dim, state_dim
-        )
-        with torch.no_grad():
-            self.drift_head.weight.mul_(0.1)
-            self.drift_head.bias.mul_(0.1)
-        self.coupling_head = VectorizedLinearHeads(
-            self.ensemble_num, self.decoder_output_dim, state_dim * self.actor_joint_num
-        )
-        with torch.no_grad():
-            self.coupling_head.weight.mul_(0.1)
-            self.coupling_head.bias.mul_(0.1)
-        self.diag_gain_head = VectorizedLinearHeads(
-            self.ensemble_num, self.decoder_output_dim, self.actor_joint_num
-        )
-        init_diag_bias = math.log(math.expm1(0.05))
-        with torch.no_grad():
-            self.diag_gain_head.weight.mul_(0.1)
-            self.diag_gain_head.bias.fill_(init_diag_bias)
+            # 3. Control-affine residual heads: drift, off-diagonal coupling, and diagonal gain
+            self.drift_head = VectorizedLinearHeads(
+                self.ensemble_num, self.decoder_output_dim, state_dim
+            )
+            with torch.no_grad():
+                self.drift_head.weight.mul_(0.1)
+                self.drift_head.bias.mul_(0.1)
+            self.coupling_head = VectorizedLinearHeads(
+                self.ensemble_num, self.decoder_output_dim, state_dim * self.actor_joint_num
+            )
+            with torch.no_grad():
+                self.coupling_head.weight.mul_(0.1)
+                self.coupling_head.bias.mul_(0.1)
+            self.diag_gain_head = VectorizedLinearHeads(
+                self.ensemble_num, self.decoder_output_dim, self.actor_joint_num
+            )
+            init_diag_bias = math.log(math.expm1(0.05)) if self.constrain_positive_diag else 0.05
+            with torch.no_grad():
+                self.diag_gain_head.weight.mul_(0.1)
+                self.diag_gain_head.bias.fill_(init_diag_bias)
+        else:
+            # Standard concatenated MLP decoder: [z_t, s_tilde, a_t] -> delta_state
+            input_feature_dim = self.transformer_embed_dim + state_dim + self.actor_joint_num
+            self._build_decoder_body(input_feature_dim, args, act_cls)
+            self.register_parameter("torque_raw_alpha", None)
+            self.register_parameter("torque_raw_gamma", None)
+            self.torque_bias_head = None
+            self.coupling_head = None
+            self.diag_gain_head = None
+            self.drift_head = VectorizedLinearHeads(
+                self.ensemble_num, self.decoder_output_dim, state_dim
+            )
+            with torch.no_grad():
+                self.drift_head.weight.mul_(0.1)
+                self.drift_head.bias.mul_(0.1)
 
     @property
     def state_heads(self):
         return self.drift_head
+
+    def _resolve_activation_cls(self, activation_function):
+        if activation_function is not None:
+            self.activation_name = getattr(activation_function, "__name__", str(activation_function)).lower()
+            return activation_function
+        act_name = str(self.activation_name).strip().lower()
+        if act_name in ("silu", "swish"):
+            self.activation_name = "silu"
+            return nn.SiLU
+        if act_name == "elu":
+            self.activation_name = "elu"
+            return nn.ELU
+        raise ValueError(f"Unsupported model activation '{self.activation_name}'. Expected 'silu' or 'elu'.")
 
     def _setup_common_attributes(self, args, g1_kinematics, pred_items):
         self.pred_items = pred_items or list(original_state_info.keys())
@@ -252,6 +288,12 @@ class HistoryModelEnsemble(nn.Module):
         self.actor_joint_ids = list(consts.actor_joint_ids)
         self.use_estimated_root_height = uses_estimated_root_height(args)
         self.use_actual_root_state = uses_actual_root_state(args)
+
+        self.control_affine = bool(getattr(args, "control_affine", True))
+        # Default True when absent from legacy args.json so pre-existing control-affine checkpoints match.
+        self.constrain_positive_diag = bool(getattr(args, "constrain_positive_diag", True))
+        self.activation_name = str(getattr(args, "activation", "silu")).lower()
+        self.use_torque_saturation = bool(getattr(args, "use_torque_saturation", True))
 
         self.w_qdot = float(getattr(args, "w_qdot", 1.0))
         self.lambda_curv = float(getattr(args, "lambda_curv", 1e-3))
@@ -338,8 +380,12 @@ class HistoryModelEnsemble(nn.Module):
         current_state_scaled: torch.Tensor,
         actions: torch.Tensor,
     ) -> torch.Tensor:
-        bias = self.torque_bias_head(current_state_scaled)
         actions_eb = actions.unsqueeze(0) if actions.dim() == 2 else actions
+        if not self.use_torque_saturation:
+            if actions_eb.shape[0] == 1 and self.ensemble_num > 1:
+                actions_eb = actions_eb.expand(self.ensemble_num, *actions_eb.shape[1:])
+            return actions_eb
+        bias = self.torque_bias_head(current_state_scaled)
         alpha = F.softplus(self.torque_raw_alpha)[:, None, :]
         gamma = F.softplus(self.torque_raw_gamma)[:, None, :]
         return actions_eb + alpha * torch.tanh(gamma * actions_eb + bias)
@@ -350,6 +396,16 @@ class HistoryModelEnsemble(nn.Module):
         current_state_scaled: torch.Tensor,
         actions: torch.Tensor,
     ) -> torch.Tensor:
+        if not self.control_affine:
+            if history_embedding.dim() == 2 and actions.dim() == 3:
+                history_embedding = history_embedding.unsqueeze(0).expand(actions.shape[0], -1, -1)
+                current_state_scaled = current_state_scaled.unsqueeze(0).expand(actions.shape[0], -1, -1)
+            elif history_embedding.dim() == 3 and actions.dim() == 2:
+                actions = actions.unsqueeze(0).expand(history_embedding.shape[0], -1, -1)
+            decoder_input = torch.cat([history_embedding, current_state_scaled, actions], dim=-1)
+            shared_features = self.decoder_body(decoder_input)
+            return self.drift_head(shared_features)
+
         backbone_input = torch.cat([history_embedding, current_state_scaled], dim=-1)
         shared_features = self.decoder_body(backbone_input)
 
@@ -357,7 +413,11 @@ class HistoryModelEnsemble(nn.Module):
         coupling_raw = self.coupling_head(shared_features).reshape(
             *drift.shape[:-1], state_dim, self.actor_joint_num
         )
-        diag_gain = F.softplus(self.diag_gain_head(shared_features)) + self.mu_min
+        diag_raw = self.diag_gain_head(shared_features)
+        if self.constrain_positive_diag:
+            diag_gain = F.softplus(diag_raw) + self.mu_min
+        else:
+            diag_gain = diag_raw
         control_matrix = (
             coupling_raw * self.coupling_offdiag_mask
             + diag_gain.unsqueeze(-2) * self.actuated_qvel_diag_basis
