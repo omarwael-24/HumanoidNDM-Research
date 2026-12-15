@@ -41,6 +41,11 @@ env/
 *.onnx
 *.onnx.data
 *.pkl
+!storage/policy/**/*.pth
+!storage/policy/**/*.onnx
+!storage/policy/**/*.onnx.data
+!storage/mocap/**/*.npz
+storage/policy/toss/
 
 # Local evaluation bundles & stray plots (keep tracked README figures in assets/figures/)
 /chao_eval_bundle/

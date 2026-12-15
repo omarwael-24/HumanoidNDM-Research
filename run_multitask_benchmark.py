@@ -28,6 +28,8 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import faulthandler
+import gc
 import json
 import os
 import pickle
@@ -35,11 +37,13 @@ import random
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from argparse import Namespace
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -197,11 +201,23 @@ POLICY_METRIC_KEYS = [
 # ---------------------------------------------------------------------------
 # Runtime Compatibility Shims (Offline W&B, JAX clip, pytorch-kinematics)
 # ---------------------------------------------------------------------------
+def apply_gpu_memory_env(env: dict[str, str] | os._Environ[str]) -> None:
+    """Configure JAX + PyTorch GPU memory sharing and unbuffered logging for Colab/GPU runs."""
+    env.setdefault("WANDB_MODE", "disabled")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    # Allow JAX/MJX and PyTorch to coexist on 15GB T4 / 22GB L4 GPUs without OOM kills:
+    # `platform` allocator returns freed CUDA memory immediately instead of holding a BFC pool.
+    env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    env.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    env.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")
+    if sys.platform.startswith("linux") and "DISPLAY" not in env:
+        env.setdefault("MUJOCO_GL", "egl")
+
+
 def apply_runtime_shims() -> None:
     """Apply runtime compatibility shims without modifying core repository files."""
-    os.environ.setdefault("WANDB_MODE", "disabled")
-    if sys.platform.startswith("linux") and "DISPLAY" not in os.environ:
-        os.environ.setdefault("MUJOCO_GL", "egl")
+    apply_gpu_memory_env(os.environ)
 
     # 1. Newer JAX versions removed a_min / a_max keyword arguments in jnp.clip.
     try:
@@ -389,6 +405,7 @@ def persist_run_artifacts(run_dir: Path, exp_name: str, rounds: int) -> tuple[Pa
 # Internal Subprocess Workers (Isolated Memory & Compatibility Shims)
 # ---------------------------------------------------------------------------
 def _run_internal_train(argv_tail: list[str]) -> None:
+    faulthandler.enable(all_threads=True)
     apply_runtime_shims()
     sys.argv = ["main_iteration.py"] + argv_tail
     runpy.run_path("main_iteration.py", run_name="__main__")
@@ -404,6 +421,7 @@ def _run_internal_policy_eval(
     max_timesteps: int | None = None,
 ) -> None:
     """Run deterministic zero-noise MuJoCo policy evaluation matching play_tracking_parallel.py."""
+    faulthandler.enable(all_threads=True)
     apply_runtime_shims()
 
     import numpy as np
@@ -490,6 +508,15 @@ def _run_internal_policy_eval(
     ptp.play(eval_args, sim, mjx_data, g1_kinematics)
     wall_s = time.perf_counter() - t0
 
+    # Release GPU memory aggressively before exiting
+    try:
+        del sim, mjx_data, g1_kinematics
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
     tmp_log_dir = Path("storage/logs") / tmp_exp
     traj_src = tmp_log_dir / "eval_rollout" / "trajectory.pkl"
     if save_val_traj and traj_src.is_file():
@@ -521,20 +548,85 @@ def _run_internal_policy_eval(
         f"success={result['metrics']['success_rate'] * 100.0:.2f}% | "
         f"qpos={result['metrics']['qpos']:.4f} | qvel={result['metrics']['qvel']:.4f} | "
         f"gl_pos={result['metrics']['gl_pos']:.4f} | energy={result['metrics']['energy']:.4f} "
-        f"({wall_s:.1f}s)"
+        f"({wall_s:.1f}s)",
+        flush=True,
     )
 
 
 # ---------------------------------------------------------------------------
 # Subprocess Orchestration Steps
 # ---------------------------------------------------------------------------
+def _describe_exit_code(rc: int) -> str:
+    if rc < 0:
+        sig_num = -rc
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            sig_name = f"SIG{sig_num}"
+        hint = ""
+        if sig_num == signal.SIGKILL:
+            hint = " (killed by OS — likely GPU VRAM or system RAM OOM; try lowering --eval_envs)"
+        elif sig_num == signal.SIGABRT:
+            hint = " (native abort — check JAX/CUDA PJRT plugin versions or GPU memory)"
+        return f"terminated by signal {sig_name} (code {rc}){hint}"
+    if rc == 137:
+        return "exit code 137 / SIGKILL (likely GPU VRAM or system RAM OOM; try lowering --eval_envs)"
+    if rc == 134:
+        return "exit code 134 / SIGABRT (native abort — check JAX/CUDA PJRT plugin versions)"
+    return f"exit code {rc}"
+
+
 def _run_subprocess(cmd: list[str], step_label: str) -> None:
     env = os.environ.copy()
-    env.setdefault("WANDB_MODE", "disabled")
-    if sys.platform.startswith("linux") and "DISPLAY" not in env:
-        env.setdefault("MUJOCO_GL", "egl")
-    print(f"\n[{step_label}] Running: {' '.join(cmd)}")
-    subprocess.run(cmd, check=True, env=env)
+    apply_gpu_memory_env(env)
+    print(f"\n[{step_label}] Running: {' '.join(cmd)}", flush=True)
+
+    tail: deque[str] = deque(maxlen=80)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        tail.append(line)
+        print(line, end="", flush=True)
+    rc = proc.wait()
+
+    if rc != 0:
+        detail = _describe_exit_code(rc)
+        tail_text = "".join(tail).strip()
+        msg = (
+            f"[{step_label}] FAILED ({detail}).\n"
+            f"Command: {' '.join(cmd)}\n"
+            f"--- Last {len(tail)} lines of output ---\n{tail_text}"
+        )
+        print(f"\nERROR: {msg}", file=sys.stderr, flush=True)
+        raise RuntimeError(msg)
+
+
+def verify_task_assets(task_names: list[str]) -> None:
+    """Fail fast with a clear message if required storage/ XML, mocap, or base policy files are missing."""
+    missing: list[str] = []
+    seen_paths: set[str] = set()
+    for task in task_names:
+        cfg = load_merged_task_config(task)
+        common = cfg["common"]
+        for key in ("xml_path", "traj_path", "onnx_path", "policy_path"):
+            rel_path = common.get(key)
+            if rel_path and rel_path not in seen_paths:
+                seen_paths.add(rel_path)
+                if not Path(rel_path).is_file():
+                    missing.append(f"{rel_path} (required by {task}:{key})")
+    if missing:
+        joined = "\n  - ".join(missing)
+        raise FileNotFoundError(
+            "Missing required storage/ asset file(s):\n  - "
+            f"{joined}\nEnsure storage/assets, storage/mocap, and storage/policy are tracked and checked out."
+        )
 
 
 def ensure_base_policy_and_val_traj(
@@ -853,6 +945,8 @@ def run_dry_run(output_root: Path, device: str) -> None:
     all_tasks = discover_all_tasks()
     print(f"[DRY-RUN] Discovered {len(all_tasks)} task configs under {CONFIG_DIR}:")
     print("  " + ", ".join(all_tasks))
+    verify_task_assets(all_tasks)
+    print("[DRY-RUN] All required storage/ XML, mocap, and base policy files verified.")
 
     # 1. Verify every task merges cleanly with every variant preset
     for task in all_tasks:
@@ -1127,6 +1221,8 @@ def main() -> None:
         raise ValueError(
             "No jobs selected. Pass --run_ablation_suite, --all_tasks, --tasks <name ...>, or --dry_run."
         )
+
+    verify_task_assets([task_name for task_name, _ in schedule])
 
     records_map = load_master_records(output_root)
     print(f"=== HumanoidNDM Multi-Task Benchmark Runner ===")
