@@ -56,4 +56,3 @@ storage/policy/toss/
 !storage/assets/**/*.png
 *.pdf
 /paper
-*.ipynb
